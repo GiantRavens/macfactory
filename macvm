@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""macvm - run a command in a disposable clean Mac, then throw the Mac away.
+
+For QA of installers and setup scripts on a Mac that has never seen them: no
+Homebrew, no Command Line Tools, a fresh font registry, fresh app settings.
+Built on tart (Apple's Virtualization framework, Apple silicon only); pin
+notebook#315. A run:
+
+  plan     golden image, its macOS version, repo, command, free disk; nothing
+           happens until this is printed (cognitive-honing rule 2)
+  clone    an APFS clone of the golden image (instant, near-zero disk)
+  boot     tart run --no-graphics, then wait for an IP and for SSH
+  prepare  optional: --gatekeeper on restores macOS's default (the vanilla
+           images ship with Gatekeeper off, which a real clean Mac does not)
+  copy     the repo, by tar over SSH (no .git, venvs or caches)
+  run      the command in the copied repo, output streamed to the terminal
+           and to the run log
+  teardown stop and delete the clone, unless --keep
+
+    macvm run --repo ~/Desktop/notebook/code/retro-terminals -- ./install.sh --no-fonts
+    macvm run --gatekeeper on --repo . -- 'tools/retro-preflight --json'
+    macvm run --keep --repo . -- true       # leave the clone running to inspect
+    macvm run --save-as clean-mac-27.2-clt --repo . -- ./prepare.sh
+                                            # on success, keep the VM as a new
+                                            # golden image instead of deleting it
+    macvm list                              # golden images and leftover clones
+    macvm clean                             # delete leftover qa-* clones
+
+Every run writes a folder under $TART_HOME/../runs/<id>/: plan.json,
+events.jsonl, vm.log (the VM's console), command.log, result.json. The exit
+status is the command's, or 2 if the VM never got far enough to run it.
+
+Guests use the vanilla images' admin/admin account. SSH is password-based
+through OpenSSH's SSH_ASKPASS, so nothing extra (sshpass, keys) is needed;
+these VMs sit on tart's private NAT network and are deleted after each run.
+"""
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+TART_HOME = Path(os.environ.get("TART_HOME", "/Volumes/mjolnir-notebook/vms/tart"))
+RUNS = TART_HOME.parent / "runs"
+GOLDEN = os.environ.get("MACVM_GOLDEN", "clean-mac-27.2")
+USER, PASSWORD = "admin", "admin"
+BOOT_TIMEOUT = 300          # seconds for an IP and a working SSH
+EXCLUDES = [".git", ".venv", "venv", "__pycache__", ".serena", "node_modules", ".DS_Store"]
+
+
+class Run:
+    def __init__(self, run_id):
+        self.id = run_id
+        self.dir = RUNS / run_id
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.start = time.monotonic()
+        self.events = open(self.dir / "events.jsonl", "a")
+
+    def event(self, kind, human=None, **fields):
+        rec = dict(event=f"macvm.{kind}", t=round(time.monotonic() - self.start, 1), **fields)
+        self.events.write(json.dumps(rec) + "\n")
+        self.events.flush()
+        if human:
+            print(f"[macvm {rec['t']:>6.1f}s] {human}", flush=True)
+
+
+def tart(*args, check=True, **kw):
+    env = dict(os.environ, TART_HOME=str(TART_HOME))
+    return subprocess.run(["tart", *args], env=env, check=check, text=True,
+                          capture_output=True, **kw)
+
+
+def vms():
+    out = tart("list", "--format", "json").stdout
+    return {v["Name"]: v for v in json.loads(out or "[]")}
+
+
+def ssh_env(tmp):
+    """OpenSSH asks SSH_ASKPASS for the password when SSH_ASKPASS_REQUIRE=force."""
+    askpass = Path(tmp) / "askpass"
+    askpass.write_text(f"#!/bin/sh\necho {shlex.quote(PASSWORD)}\n")
+    askpass.chmod(0o700)
+    return dict(os.environ, SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE="force",
+                DISPLAY=os.environ.get("DISPLAY", ":0"))
+
+
+def ssh_cmd(ip):
+    return ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10",
+            "-o", "PreferredAuthentications=password,keyboard-interactive",
+            "-o", "PubkeyAuthentication=no", f"{USER}@{ip}"]
+
+
+def wait_ssh(run, ip, env, deadline):
+    while time.monotonic() < deadline:
+        r = subprocess.run([*ssh_cmd(ip), "true"], env=env, capture_output=True,
+                           stdin=subprocess.DEVNULL)
+        if r.returncode == 0:
+            return True
+        time.sleep(3)
+    return False
+
+
+def cmd_run(args):
+    # ---- parse
+    if "--" not in args:
+        sys.exit("usage: macvm run [--repo DIR] [--golden NAME] [--gatekeeper on] [--keep] "
+                 "[--timeout SEC] -- COMMAND...")
+    opts, command = args[:args.index("--")], args[args.index("--") + 1:]
+    def opt(name, default=None):
+        return opts[opts.index(name) + 1] if name in opts else default
+    golden = opt("--golden", GOLDEN)
+    repo = Path(opt("--repo", ".")).expanduser().resolve()
+    keep = "--keep" in opts
+    save_as = opt("--save-as")
+    gatekeeper = opt("--gatekeeper", "as-imaged")
+    timeout = int(opt("--timeout", "3600"))
+    command_str = " ".join(command) if len(command) > 1 else command[0]
+
+    run_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + repo.name
+    clone = f"qa-{run_id}"[:60]
+    run = Run(run_id)
+
+    # ---- plan
+    have = vms()
+    free = shutil.disk_usage(TART_HOME).free // 2**30
+    plan = dict(golden=golden, golden_present=golden in have, clone=clone, repo=str(repo),
+                command=command_str, gatekeeper=gatekeeper, keep=keep, save_as=save_as,
+                timeout_s=timeout,
+                tart_home=str(TART_HOME), free_gib=free, run_dir=str(run.dir))
+    (run.dir / "plan.json").write_text(json.dumps(plan, indent=2))
+    run.event("plan", f"plan: {golden} -> {clone}; repo {repo.name}; `{command_str}`; "
+              f"gatekeeper {gatekeeper}; {free} GiB free", **plan)
+    problems = []
+    if golden not in have:
+        problems.append(f"golden image {golden!r} not found (macvm list)")
+    if not repo.is_dir():
+        problems.append(f"repo {repo} is not a folder")
+    if save_as and save_as in have:
+        problems.append(f"--save-as {save_as!r} already exists; delete it or pick another name")
+    if free < 10:
+        problems.append(f"only {free} GiB free on {TART_HOME}")
+    if problems:
+        for p in problems:
+            run.event("refused", f"REFUSED: {p}", reason=p)
+        return finish(run, 2, "refused", plan)
+
+    vm_proc, ip, senv = None, None, None
+    tmp = tempfile.mkdtemp(prefix="macvm-")
+    status, stage = 2, "clone"
+    try:
+        # ---- clone and boot
+        t0 = time.monotonic()
+        tart("clone", golden, clone)
+        run.event("cloned", f"cloned in {time.monotonic() - t0:.1f}s")
+        stage = "boot"
+        vm_log = open(run.dir / "vm.log", "w")
+        env = dict(os.environ, TART_HOME=str(TART_HOME))
+        vm_proc = subprocess.Popen(["tart", "run", "--no-graphics", clone], env=env,
+                                   stdout=vm_log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + BOOT_TIMEOUT
+        r = tart("ip", "--wait", str(BOOT_TIMEOUT), clone, check=False)
+        ip = r.stdout.strip()
+        if r.returncode != 0 or not ip:
+            run.event("failed", f"FAILED: no IP within {BOOT_TIMEOUT}s ({r.stderr.strip()})",
+                      stage=stage)
+            return finish(run, 2, stage, plan)
+        senv = ssh_env(tmp)
+        if not wait_ssh(run, ip, senv, deadline):
+            run.event("failed", f"FAILED: SSH to {ip} not ready within {BOOT_TIMEOUT}s", stage=stage)
+            return finish(run, 2, stage, plan)
+        ver = subprocess.run([*ssh_cmd(ip), "sw_vers -productVersion; sw_vers -buildVersion; "
+                              "xcode-select -p 2>/dev/null || echo no-CLT; "
+                              "command -v brew || echo no-brew; spctl --status"],
+                             env=senv, capture_output=True, text=True).stdout.split()
+        run.event("booted", f"booted: {ip}, guest {' '.join(ver)}", ip=ip, guest=ver)
+
+        # ---- prepare
+        stage = "prepare"
+        if gatekeeper == "on":
+            r = subprocess.run([*ssh_cmd(ip), "sudo spctl --global-enable 2>/dev/null || "
+                                "sudo spctl --master-enable; spctl --status"],
+                               env=senv, capture_output=True, text=True)
+            run.event("gatekeeper", f"gatekeeper: {r.stdout.strip() or r.stderr.strip()}",
+                      output=r.stdout.strip(), rc=r.returncode)
+
+        # ---- copy
+        stage = "copy"
+        t0 = time.monotonic()
+        excl = sum((["--exclude", e] for e in EXCLUDES), [])
+        tar_out = subprocess.Popen(["tar", "-C", str(repo.parent), *excl, "-cf", "-", repo.name],
+                                   stdout=subprocess.PIPE)
+        r = subprocess.run([*ssh_cmd(ip), "mkdir -p qa && tar -C qa -xf -"], env=senv,
+                           stdin=tar_out.stdout, capture_output=True, text=True)
+        tar_out.wait()
+        if r.returncode != 0 or tar_out.returncode != 0:
+            run.event("failed", f"FAILED: copy ({r.stderr.strip()})", stage=stage)
+            return finish(run, 2, stage, plan)
+        run.event("copied", f"copied {repo.name} in {time.monotonic() - t0:.1f}s")
+
+        # ---- run
+        stage = "command"
+        remote = f"cd ~/qa/{shlex.quote(repo.name)} && {command_str}"
+        run.event("command", f"running: {command_str}", command=command_str)
+        t0 = time.monotonic()
+        with open(run.dir / "command.log", "w") as log:
+            p = subprocess.Popen([*ssh_cmd(ip), "-tt", remote], env=senv, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                for line in p.stdout:
+                    sys.stdout.write("  | " + line)
+                    log.write(line)
+                status = p.wait(timeout=max(1, timeout - (time.monotonic() - t0)))
+            except subprocess.TimeoutExpired:
+                p.kill()
+                run.event("failed", f"FAILED: command exceeded {timeout}s", stage=stage)
+                return finish(run, 2, stage, plan)
+        run.event("exited", f"command exited {status} after {time.monotonic() - t0:.1f}s",
+                  exit=status, elapsed_s=round(time.monotonic() - t0, 1))
+        stage = "done"
+        return finish(run, status, stage, plan, ip=ip)
+    except subprocess.CalledProcessError as e:
+        run.event("failed", f"FAILED at {stage}: {e.stderr or e}", stage=stage)
+        return finish(run, 2, stage, plan)
+    finally:
+        saved = False
+        if save_as and status == 0 and stage == "done":
+            # A saved image must be shut down from inside: `tart stop` cuts
+            # power before macOS flushes its last writes, which left an empty
+            # iTerm.app in the first prepared image (2026-11-28).
+            subprocess.run([*ssh_cmd(ip), "sync; sudo shutdown -h now"], env=senv,
+                           capture_output=True, timeout=60)
+            try:
+                vm_proc.wait(timeout=180)
+                run.event("shutdown", "guest shut itself down cleanly")
+            except subprocess.TimeoutExpired:
+                run.event("shutdown", "guest did not power off in 180 s; forcing stop",
+                          forced=True)
+                tart("stop", "--timeout", "60", clone, check=False)
+                vm_proc.wait(timeout=90)
+            r = tart("rename", clone, save_as, check=False)
+            saved = r.returncode == 0
+            run.event("saved" if saved else "failed",
+                      f"saved as golden image {save_as}" if saved else
+                      f"FAILED to save as {save_as}: {r.stderr.strip()}", name=save_as)
+        if saved:
+            pass
+        elif keep:
+            run.event("kept", f"kept {clone} running; stop with: TART_HOME={TART_HOME} "
+                      f"tart stop {clone} && tart delete {clone}", clone=clone)
+        else:
+            tart("stop", clone, check=False)
+            if vm_proc:
+                try:
+                    vm_proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    vm_proc.kill()
+            tart("delete", clone, check=False)
+            run.event("deleted", f"deleted {clone}")
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def finish(run, status, stage, plan, **extra):
+    result = dict(run=run.id, exit=status, stage=stage, golden=plan["golden"],
+                  command=plan["command"], elapsed_s=round(time.monotonic() - run.start, 1),
+                  run_dir=str(run.dir), **extra)
+    (run.dir / "result.json").write_text(json.dumps(result, indent=2))
+    run.event("finish", f"finish: exit {status} (stage {stage}); logs in {run.dir}", **result)
+    return status
+
+
+def cmd_list(_):
+    for name, v in sorted(vms().items()):
+        kind = "clone" if name.startswith("qa-") else "image"
+        print(f"{kind:<6} {name:<40} {v.get('State', '?'):<9} {v.get('Disk', '?')} GB disk, "
+              f"{v.get('Size', '?')} GB used")
+    print(f"TART_HOME={TART_HOME}  free {shutil.disk_usage(TART_HOME).free // 2**30} GiB")
+
+
+def cmd_clean(_):
+    for name, v in vms().items():
+        if name.startswith("qa-"):
+            tart("stop", name, check=False)
+            tart("delete", name, check=False)
+            print(f"deleted {name}")
+
+
+def main():
+    if not shutil.which("tart"):
+        sys.exit("macvm: tart not found (brew install openai/tools/tart)")
+    if not TART_HOME.is_dir():
+        sys.exit(f"macvm: {TART_HOME} missing; is the mjolnir-notebook NVMe mounted?")
+    args = sys.argv[1:]
+    cmds = {"run": cmd_run, "list": cmd_list, "clean": cmd_clean}
+    if not args or args[0] not in cmds:
+        print(__doc__)
+        return 0
+    return cmds[args[0]](args[1:]) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
