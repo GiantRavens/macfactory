@@ -1,6 +1,17 @@
-# macvm image lock: what each golden image was built from, so the family
-# can be rebuilt byte-for-byte on any Apple-silicon Mac with tart.
-# format: <local image>  <source>  [prepare script]
-clean-mac-27.2             ghcr.io/cirruslabs/macos-golden-gate-vanilla@sha256:b35695ce30453bcc1db961a476740be72a44c2a2e464b73ece1ff0fcac12a873
-clean-mac-27.2-clt-iterm2  clean-mac-27.2  prepare/clt-iterm2.sh
-clean-mac-27.2-hammerspoon clean-mac-27.2-clt-iterm2  prepare/hammerspoon.sh
+# macfactory image lock: how each golden image is built, so the family can be
+# rebuilt on any Apple-silicon Mac with `macfactory bootstrap NAME`.
+#
+#   from=ipsw:latest|URL   install macOS from Apple's restore image (fetched from
+#                          Apple by the Virtualization framework), then Setup
+#                          Assistant by hand. Pin a version by giving the Apple
+#                          IPSW URL instead of "latest".
+#   from=oci:REF@sha256:.. pull a published image by digest (third party)
+#   from=IMAGE             clone IMAGE and run prepare= inside it
+#   needs=VAR              refuse unless VAR=1: the script installs Apple software
+#                          whose license the person building accepts themselves
+#   alt=oci:...            the third-party shortcut `bootstrap --third-party` uses
+#
+# The images on the maintainer's Mac were built with the alt= digest below.
+clean-mac-27.2              from=ipsw:latest  prepare=prepare/base.sh  alt=oci:ghcr.io/cirruslabs/macos-golden-gate-vanilla@sha256:b35695ce30453bcc1db961a476740be72a44c2a2e464b73ece1ff0fcac12a873
+clean-mac-27.2-clt-iterm2   from=clean-mac-27.2  prepare=prepare/clt-iterm2.sh  needs=APPLE_LICENSE_ACCEPTED
+clean-mac-27.2-hammerspoon  from=clean-mac-27.2-clt-iterm2  prepare=prepare/hammerspoon.sh

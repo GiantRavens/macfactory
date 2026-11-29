@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""macfactory - run a command in a disposable clean Mac, then throw the Mac away.
+
+For QA of installers and setup scripts on a Mac that has never seen them: no
+Homebrew, no Command Line Tools, a fresh font registry, fresh app settings.
+Built on tart (Apple's Virtualization framework, Apple silicon only). A run:
+
+  plan     golden image, repo, command, free disk; nothing happens until
+           this is printed
+  clone    an APFS clone of the golden image (instant, near-zero disk)
+  boot     tart run --no-graphics, then wait for an IP and for SSH
+  prepare  optional: --gatekeeper on, for images that ship with it off
+  copy     the repo, by tar over SSH (no .git, venvs or caches)
+  run      the command in the copied repo, output streamed to the terminal
+           and to the run log
+  teardown stop and delete the clone, unless --keep
+
+    macfactory bootstrap clean-mac-27.2       # build an image from images.lock
+    macfactory bootstrap --plan clean-mac-27.2-hammerspoon   # show the steps only
+    macfactory run --repo ~/code/myproject -- ./install.sh
+    macfactory run --gatekeeper on --repo . -- 'tools/preflight --json'
+    macfactory run --keep --repo . -- true    # leave the clone running to inspect
+    macfactory run --save-as my-image --repo prepare -- ./my-prepare.sh
+                                              # on success, keep the VM as a new
+                                              # golden image instead of deleting it
+    macfactory list                           # golden images and leftover clones
+    macfactory clean                          # delete leftover qa-* clones
+
+Settings come from the environment, then ~/.config/macfactory/config (shell
+KEY=value lines): TART_HOME (default ~/.tart, tart's own), MACFACTORY_RUNS
+(default ~/Library/Logs/macfactory), MACFACTORY_GOLDEN (default clean-mac-27.2).
+
+Every run writes a folder under $MACFACTORY_RUNS/<id>/: plan.json,
+events.jsonl, vm.log (the VM's console), command.log, result.json. The exit
+status is the command's, or 2 if the VM never got far enough to run it.
+
+Guests use an admin/admin account. SSH is password-based through OpenSSH's
+SSH_ASKPASS, so nothing extra (sshpass, keys) is needed; these VMs sit on
+tart's private NAT network and are deleted after each run.
+"""
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LOCK = HERE / "images.lock"
+
+
+def load_config():
+    """KEY=value lines from ~/.config/macfactory/config; the environment wins."""
+    cfg = {}
+    path = Path(os.environ.get("MACFACTORY_CONFIG", "~/.config/macfactory/config")).expanduser()
+    if path.is_file():
+        for raw in path.read_text().splitlines():
+            line = raw.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                key = key.strip().removeprefix("export").strip()
+                cfg[key] = os.path.expandvars(value.strip().strip("\"'"))
+    return cfg
+
+
+CFG = load_config()
+
+
+def setting(key, default, *aliases):
+    for source in (os.environ, CFG):
+        for k in (key, *aliases):
+            if source.get(k):
+                return source[k]
+    return default
+
+
+TART_HOME = Path(setting("TART_HOME", "~/.tart")).expanduser()
+RUNS = Path(setting("MACFACTORY_RUNS", "~/Library/Logs/macfactory")).expanduser()
+GOLDEN = setting("MACFACTORY_GOLDEN", "clean-mac-27.2", "MACVM_GOLDEN")
+USER, PASSWORD = "admin", "admin"
+BOOT_TIMEOUT = 300          # seconds for an IP and a working SSH
+EXCLUDES = [".git", ".venv", "venv", "__pycache__", ".serena", "node_modules", ".DS_Store"]
+
+
+class Run:
+    def __init__(self, run_id):
+        self.id = run_id
+        self.dir = RUNS / run_id
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.start = time.monotonic()
+        self.events = open(self.dir / "events.jsonl", "a")
+
+    def event(self, kind, human=None, **fields):
+        rec = dict(event=f"macfactory.{kind}", t=round(time.monotonic() - self.start, 1), **fields)
+        self.events.write(json.dumps(rec) + "\n")
+        self.events.flush()
+        if human:
+            print(f"[macfactory {rec['t']:>6.1f}s] {human}", flush=True)
+
+
+def tart(*args, check=True, **kw):
+    env = dict(os.environ, TART_HOME=str(TART_HOME))
+    return subprocess.run(["tart", *args], env=env, check=check, text=True,
+                          capture_output=True, **kw)
+
+
+def vms():
+    out = tart("list", "--format", "json").stdout
+    return {v["Name"]: v for v in json.loads(out or "[]")}
+
+
+def ssh_env(tmp):
+    """OpenSSH asks SSH_ASKPASS for the password when SSH_ASKPASS_REQUIRE=force."""
+    askpass = Path(tmp) / "askpass"
+    askpass.write_text(f"#!/bin/sh\necho {shlex.quote(PASSWORD)}\n")
+    askpass.chmod(0o700)
+    return dict(os.environ, SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE="force",
+                DISPLAY=os.environ.get("DISPLAY", ":0"))
+
+
+def ssh_cmd(ip):
+    return ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10",
+            "-o", "PreferredAuthentications=password,keyboard-interactive",
+            "-o", "PubkeyAuthentication=no", f"{USER}@{ip}"]
+
+
+def wait_ssh(run, ip, env, deadline):
+    while time.monotonic() < deadline:
+        r = subprocess.run([*ssh_cmd(ip), "true"], env=env, capture_output=True,
+                           stdin=subprocess.DEVNULL)
+        if r.returncode == 0:
+            return True
+        time.sleep(3)
+    return False
+
+
+def cmd_run(args):
+    # ---- parse
+    if "--" not in args:
+        sys.exit("usage: macfactory run [--repo DIR] [--golden NAME] [--gatekeeper on] [--keep] "
+                 "[--timeout SEC] -- COMMAND...")
+    opts, command = args[:args.index("--")], args[args.index("--") + 1:]
+    def opt(name, default=None):
+        return opts[opts.index(name) + 1] if name in opts else default
+    golden = opt("--golden", GOLDEN)
+    repo = Path(opt("--repo", ".")).expanduser().resolve()
+    keep = "--keep" in opts
+    save_as = opt("--save-as")
+    gatekeeper = opt("--gatekeeper", "as-imaged")
+    timeout = int(opt("--timeout", "3600"))
+    command_str = " ".join(command) if len(command) > 1 else command[0]
+
+    run_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + repo.name
+    clone = f"qa-{run_id}"[:60]
+    run = Run(run_id)
+
+    # ---- plan
+    have = vms()
+    free = shutil.disk_usage(TART_HOME).free // 2**30
+    plan = dict(golden=golden, golden_present=golden in have, clone=clone, repo=str(repo),
+                command=command_str, gatekeeper=gatekeeper, keep=keep, save_as=save_as,
+                timeout_s=timeout,
+                tart_home=str(TART_HOME), free_gib=free, run_dir=str(run.dir))
+    (run.dir / "plan.json").write_text(json.dumps(plan, indent=2))
+    run.event("plan", f"plan: {golden} -> {clone}; repo {repo.name}; `{command_str}`; "
+              f"gatekeeper {gatekeeper}; {free} GiB free", **plan)
+    problems = []
+    if golden not in have:
+        problems.append(f"golden image {golden!r} not found (macfactory list; build it with: macfactory bootstrap {golden})")
+    if not repo.is_dir():
+        problems.append(f"repo {repo} is not a folder")
+    if save_as and save_as in have:
+        problems.append(f"--save-as {save_as!r} already exists; delete it or pick another name")
+    if free < 10:
+        problems.append(f"only {free} GiB free on {TART_HOME}")
+    if problems:
+        for p in problems:
+            run.event("refused", f"REFUSED: {p}", reason=p)
+        return finish(run, 2, "refused", plan)
+
+    vm_proc, ip, senv = None, None, None
+    tmp = tempfile.mkdtemp(prefix="macfactory-")
+    status, stage = 2, "clone"
+    try:
+        # ---- clone and boot
+        t0 = time.monotonic()
+        tart("clone", golden, clone)
+        run.event("cloned", f"cloned in {time.monotonic() - t0:.1f}s")
+        stage = "boot"
+        vm_log = open(run.dir / "vm.log", "w")
+        env = dict(os.environ, TART_HOME=str(TART_HOME))
+        vm_proc = subprocess.Popen(["tart", "run", "--no-graphics", clone], env=env,
+                                   stdout=vm_log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + BOOT_TIMEOUT
+        r = tart("ip", "--wait", str(BOOT_TIMEOUT), clone, check=False)
+        ip = r.stdout.strip()
+        if r.returncode != 0 or not ip:
+            run.event("failed", f"FAILED: no IP within {BOOT_TIMEOUT}s ({r.stderr.strip()})",
+                      stage=stage)
+            return finish(run, 2, stage, plan)
+        senv = ssh_env(tmp)
+        if not wait_ssh(run, ip, senv, deadline):
+            run.event("failed", f"FAILED: SSH to {ip} not ready within {BOOT_TIMEOUT}s", stage=stage)
+            return finish(run, 2, stage, plan)
+        ver = subprocess.run([*ssh_cmd(ip), "sw_vers -productVersion; sw_vers -buildVersion; "
+                              "xcode-select -p 2>/dev/null || echo no-CLT; "
+                              "command -v brew || echo no-brew; spctl --status"],
+                             env=senv, capture_output=True, text=True).stdout.split()
+        run.event("booted", f"booted: {ip}, guest {' '.join(ver)}", ip=ip, guest=ver)
+
+        # ---- prepare
+        stage = "prepare"
+        if gatekeeper == "on":
+            r = subprocess.run([*ssh_cmd(ip), "sudo spctl --global-enable 2>/dev/null || "
+                                "sudo spctl --master-enable; spctl --status"],
+                               env=senv, capture_output=True, text=True)
+            run.event("gatekeeper", f"gatekeeper: {r.stdout.strip() or r.stderr.strip()}",
+                      output=r.stdout.strip(), rc=r.returncode)
+
+        # ---- copy
+        stage = "copy"
+        t0 = time.monotonic()
+        excl = sum((["--exclude", e] for e in EXCLUDES), [])
+        tar_out = subprocess.Popen(["tar", "-C", str(repo.parent), *excl, "-cf", "-", repo.name],
+                                   stdout=subprocess.PIPE)
+        r = subprocess.run([*ssh_cmd(ip), "mkdir -p qa && tar -C qa -xf -"], env=senv,
+                           stdin=tar_out.stdout, capture_output=True, text=True)
+        tar_out.wait()
+        if r.returncode != 0 or tar_out.returncode != 0:
+            run.event("failed", f"FAILED: copy ({r.stderr.strip()})", stage=stage)
+            return finish(run, 2, stage, plan)
+        run.event("copied", f"copied {repo.name} in {time.monotonic() - t0:.1f}s")
+
+        # ---- run
+        stage = "command"
+        # SSH gives a bare PATH (/usr/bin:/bin:/usr/sbin:/sbin); a new user's
+        # Terminal also has /etc/paths (incl. /usr/local/bin) via path_helper.
+        remote = (f'eval "$(/usr/libexec/path_helper -s)"; '
+                  f"cd ~/qa/{shlex.quote(repo.name)} && {command_str}")
+        run.event("command", f"running: {command_str}", command=command_str)
+        t0 = time.monotonic()
+        with open(run.dir / "command.log", "w") as log:
+            p = subprocess.Popen([*ssh_cmd(ip), "-tt", remote], env=senv, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                for line in p.stdout:
+                    sys.stdout.write("  | " + line)
+                    log.write(line)
+                status = p.wait(timeout=max(1, timeout - (time.monotonic() - t0)))
+            except subprocess.TimeoutExpired:
+                p.kill()
+                run.event("failed", f"FAILED: command exceeded {timeout}s", stage=stage)
+                return finish(run, 2, stage, plan)
+        run.event("exited", f"command exited {status} after {time.monotonic() - t0:.1f}s",
+                  exit=status, elapsed_s=round(time.monotonic() - t0, 1))
+        stage = "done"
+        return finish(run, status, stage, plan, ip=ip)
+    except subprocess.CalledProcessError as e:
+        run.event("failed", f"FAILED at {stage}: {e.stderr or e}", stage=stage)
+        return finish(run, 2, stage, plan)
+    finally:
+        saved = False
+        if save_as and status == 0 and stage == "done":
+            # A saved image must be shut down from inside: `tart stop` cuts
+            # power before macOS flushes its last writes, which left an empty
+            # iTerm.app in the first prepared image (2026-11-28).
+            subprocess.run([*ssh_cmd(ip), "sync; sudo shutdown -h now"], env=senv,
+                           capture_output=True, timeout=60)
+            try:
+                vm_proc.wait(timeout=180)
+                run.event("shutdown", "guest shut itself down cleanly")
+            except subprocess.TimeoutExpired:
+                run.event("shutdown", "guest did not power off in 180 s; forcing stop",
+                          forced=True)
+                tart("stop", "--timeout", "60", clone, check=False)
+                vm_proc.wait(timeout=90)
+            r = tart("rename", clone, save_as, check=False)
+            saved = r.returncode == 0
+            run.event("saved" if saved else "failed",
+                      f"saved as golden image {save_as}" if saved else
+                      f"FAILED to save as {save_as}: {r.stderr.strip()}", name=save_as)
+        if saved:
+            pass
+        elif keep:
+            run.event("kept", f"kept {clone} running; stop with: TART_HOME={TART_HOME} "
+                      f"tart stop {clone} && tart delete {clone}", clone=clone)
+        else:
+            tart("stop", clone, check=False)
+            if vm_proc:
+                try:
+                    vm_proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    vm_proc.kill()
+            tart("delete", clone, check=False)
+            run.event("deleted", f"deleted {clone}")
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def finish(run, status, stage, plan, **extra):
+    result = dict(run=run.id, exit=status, stage=stage, golden=plan["golden"],
+                  command=plan["command"], elapsed_s=round(time.monotonic() - run.start, 1),
+                  run_dir=str(run.dir), **extra)
+    (run.dir / "result.json").write_text(json.dumps(result, indent=2))
+    run.event("finish", f"finish: exit {status} (stage {stage}); logs in {run.dir}", **result)
+    return status
+
+
+def cmd_list(_):
+    for name, v in sorted(vms().items()):
+        kind = "clone" if name.startswith("qa-") else "image"
+        print(f"{kind:<6} {name:<40} {v.get('State', '?'):<9} {v.get('Disk', '?')} GB disk, "
+              f"{v.get('Size', '?')} GB used")
+    print(f"TART_HOME={TART_HOME}  free {shutil.disk_usage(TART_HOME).free // 2**30} GiB")
+
+
+def cmd_clean(_):
+    for name, v in vms().items():
+        if name.startswith("qa-"):
+            tart("stop", name, check=False)
+            tart("delete", name, check=False)
+            print(f"deleted {name}")
+
+
+def read_lock():
+    """images.lock: one image per line, `name from=SOURCE [prepare=SCRIPT] [needs=VAR] [alt=SOURCE]`."""
+    images = {}
+    for raw in LOCK.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            name, *fields = line.split()
+            images[name] = dict(f.split("=", 1) for f in fields)
+    return images
+
+
+SETUP_STEPS = """
+A window opens on a Mac that has just been installed from Apple's restore image.
+Walk through Setup Assistant like a new owner, with these answers:
+
+  Apple Account     choose "Set Up Later" / skip. Never sign in with your own
+                    Apple Account: the image would carry it into every clone.
+  Account           full name admin, account name admin, password admin
+                    (clones live on tart's private network inside this Mac)
+  Analytics, Siri,  decline or skip; nothing is needed
+  Screen Time
+
+Then, in the guest:
+  System Settings > General > Sharing > Remote Login: on
+  Apple menu > Shut Down
+
+macfactory waits for the window to close, then finishes the image over SSH
+(prepare/base.sh: passwordless sudo, no sleep, no screen lock, auto-login).
+"""
+
+
+def cmd_bootstrap(args):
+    usage = "usage: macfactory bootstrap [--plan] [--third-party] IMAGE"
+    names = [a for a in args if not a.startswith("--")]
+    if len(names) != 1:
+        sys.exit(usage)
+    lock, have = read_lock(), vms()
+    third_party = "--third-party" in args
+
+    # walk back from the target to the first image that already exists
+    chain, name = [], names[0]
+    while name not in have:
+        if name not in lock:
+            sys.exit(f"macfactory: {name} is not in images.lock (known: {', '.join(lock)})")
+        chain.append(name)
+        source = lock[name]["from"]
+        if source.startswith(("ipsw:", "oci:")):
+            break
+        name = source
+    chain.reverse()
+    if not chain:
+        print(f"{names[0]} already exists (macfactory list)")
+        return 0
+
+    # the plan, printed before anything runs
+    steps = []
+    for n in chain:
+        entry, source = lock[n], lock[n]["from"]
+        if source.startswith("ipsw:") and third_party and "alt" in entry:
+            steps.append((n, "pull", entry["alt"].removeprefix("oci:")))
+        elif source.startswith("ipsw:"):
+            steps.append((n, "ipsw", source.removeprefix("ipsw:")))
+        elif source.startswith("oci:"):
+            steps.append((n, "pull", source.removeprefix("oci:")))
+        else:
+            steps.append((n, "prepare", source))
+    print(f"bootstrap plan ({len(steps)} step(s), TART_HOME={TART_HOME}):")
+    for n, kind, source in steps:
+        what = {"ipsw": f"install macOS from Apple's restore image ({source}), then Setup Assistant by hand",
+                "pull": f"pull the third-party image {source}",
+                "prepare": f"clone {source}, run {lock[n].get('prepare')}"}[kind]
+        print(f"  {n:<32} {what}")
+
+    # Apple licence gates: refuse before any download, not halfway through
+    missing = [(n, lock[n]["needs"]) for n, _, _ in steps
+               if lock[n].get("needs") and os.environ.get(lock[n]["needs"]) != "1"]
+    for n, var in missing:
+        print(f"REFUSED: {n} installs Apple software whose license you accept yourself "
+              f"(the Command Line Tools: the Xcode and Apple SDKs Agreement, "
+              f"developer.apple.com/support/terms). Read it, then rerun with {var}=1.")
+    if missing:
+        return 2
+    if "--plan" in args:
+        return 0
+
+    env = dict(os.environ, TART_HOME=str(TART_HOME))
+    for n, kind, source in steps:
+        print(f"== {n} ==", flush=True)
+        if kind == "pull":
+            rc = subprocess.run(["tart", "clone", source, n], env=env).returncode
+        elif kind == "ipsw":
+            rc = bootstrap_ipsw(n, source, env)
+        else:
+            script = Path(lock[n]["prepare"])
+            command = f"./{script.name}"
+            if lock[n].get("needs"):
+                command = f"{lock[n]['needs']}=1 {command}"
+            rc = cmd_run(["--golden", source, "--save-as", n, "--timeout", "2400",
+                          "--repo", str(HERE / script.parent), "--", command])
+        if rc != 0:
+            print(f"bootstrap stopped: {n} failed (exit {rc})")
+            return rc
+    print(f"built: {', '.join(chain)}")
+    return 0
+
+
+def bootstrap_ipsw(name, ipsw, env):
+    """Apple's restore image -> Setup Assistant by hand -> prepare/base.sh over SSH."""
+    install = f"{name}-install"
+    if install not in vms():
+        print(f"creating {install} from {ipsw!r}; 'latest' asks Apple's servers for the newest "
+              "macOS this Mac can virtualize (a download of roughly 20 GB)", flush=True)
+        rc = subprocess.run(["tart", "create", install, "--from-ipsw", ipsw, "--disk-size", "80"],
+                            env=env).returncode
+        if rc != 0:
+            return rc
+    print(SETUP_STEPS)
+    try:
+        input("Press Return to open the window... ")
+    except EOFError:
+        print("bootstrap needs a terminal for Setup Assistant; rerun it interactively")
+        return 2
+    subprocess.run(["tart", "run", install], env=env)
+    rc = cmd_run(["--golden", install, "--save-as", name, "--timeout", "900",
+                  "--repo", str(HERE / "prepare"), "--", "./base.sh"])
+    if rc == 0:
+        print(f"{install} is no longer needed; remove it when you like: "
+              f"TART_HOME={TART_HOME} tart delete {install}")
+    return rc
+
+
+
+def main():
+    if not shutil.which("tart"):
+        sys.exit("macfactory: tart not found (brew install openai/tools/tart)")
+    if not TART_HOME.is_dir():
+        if TART_HOME == Path("~/.tart").expanduser():
+            TART_HOME.mkdir()
+        else:
+            sys.exit(f"macfactory: TART_HOME {TART_HOME} missing; mount the disk it lives on, "
+                     "or change TART_HOME in ~/.config/macfactory/config")
+    if not RUNS.parent.is_dir():
+        sys.exit(f"macfactory: {RUNS.parent} missing (MACFACTORY_RUNS={RUNS}); mount the disk "
+                 "it lives on, or change MACFACTORY_RUNS in ~/.config/macfactory/config")
+    RUNS.mkdir(exist_ok=True)
+    args = sys.argv[1:]
+    cmds = {"run": cmd_run, "bootstrap": cmd_bootstrap, "list": cmd_list, "clean": cmd_clean}
+    if not args or args[0] not in cmds:
+        print(__doc__)
+        return 0
+    return cmds[args[0]](args[1:]) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

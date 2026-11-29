@@ -1,9 +1,7 @@
 #!/bin/bash
 # Prepare a golden image for testing Hammerspoon Spoons (klonk): the
 # clt-iterm2 image plus Hammerspoon and a standalone `lua` for unit tests.
-# Run by:
-#   macvm run --golden clean-mac-27.2-clt-iterm2 --save-as clean-mac-27.2-hammerspoon \
-#     --timeout 1800 --repo prepare -- ./hammerspoon.sh
+# Run by: macfactory bootstrap clean-mac-27.2-hammerspoon
 # Downloads are pinned by version and SHA-256, so a rebuild gets the same bytes.
 # No privacy grants: Accessibility and Input Monitoring live in the system TCC
 # database, which SIP keeps read-only even with Full Disk Access (tried

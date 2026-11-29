@@ -1,0 +1,103 @@
+#!/bin/bash
+# macfactory-gate: run a repo's clean-Mac test on the exact commits being pushed.
+#
+# Called from a project's .githooks/pre-push, which passes git's stdin through:
+#   exec /path/to/macfactory-gate pre-push "$@"
+#
+# The project declares what to run in ci/macfactory.conf (shell syntax; the
+# older name ci/macvm.conf is still read):
+#   GOLDEN=clean-mac-27.2-clt-iterm2   # image to clone
+#   TEST=ci/macos-test.sh              # command run inside the VM, from repo root
+#   TIMEOUT=900                        # seconds for the whole VM run
+#
+# Outcomes, all said out loud:
+#   PASS     every pushed tip passed in a fresh clone       -> push proceeds
+#   FAIL     a test failed, or the VM run broke              -> push blocked
+#   SKIPPED  this machine cannot run the test: not Apple     -> push proceeds,
+#            silicon, no tart, image disk missing, image        unless
+#            not built (each skip says how to fix it)           MACFACTORY_REQUIRED=1
+# MACFACTORY_SKIP=1 skips on purpose (logged as such); `git push --no-verify`
+# bypasses the hook. The MACVM_* names of these variables still work.
+# Every outcome appends one line to $MACFACTORY_RUNS/gate-history.jsonl.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+MACFACTORY="$HERE/macfactory"
+ZERO=0000000000000000000000000000000000000000
+
+# settings: environment first, then ~/.config/macfactory/config, then defaults
+env_tart="${TART_HOME:-}"; env_runs="${MACFACTORY_RUNS:-}"; env_req="${MACFACTORY_REQUIRED:-${MACVM_REQUIRED:-}}"
+cfg="${MACFACTORY_CONFIG:-$HOME/.config/macfactory/config}"
+# shellcheck disable=SC1090
+[ -f "$cfg" ] && . "$cfg"
+export TART_HOME="${env_tart:-${TART_HOME:-$HOME/.tart}}"
+export MACFACTORY_RUNS="${env_runs:-${MACFACTORY_RUNS:-$HOME/Library/Logs/macfactory}}"
+REQUIRED="${env_req:-${MACFACTORY_REQUIRED:-}}"
+SKIP_ON_PURPOSE="${MACFACTORY_SKIP:-${MACVM_SKIP:-}}"
+HISTORY="$MACFACTORY_RUNS/gate-history.jsonl"
+
+[ "${1:-}" = "pre-push" ] || { echo "usage: macfactory-gate pre-push [remote] [url] < refs" >&2; exit 64; }
+REPO="$(git rev-parse --show-toplevel)" || exit 1
+NAME="$(basename "$REPO")"
+CONF="$REPO/ci/macfactory.conf"
+[ -f "$CONF" ] || CONF="$REPO/ci/macvm.conf"
+
+say()  { echo "macfactory-gate[$NAME]: $*" >&2; }
+log()  {  # outcome sha detail; never creates a folder on a disk that is not mounted
+  [ -d "$(dirname "$MACFACTORY_RUNS")" ] || return 0
+  mkdir -p "$MACFACTORY_RUNS"
+  printf '{"ts":"%s","repo":"%s","outcome":"%s","sha":"%s","detail":"%s"}\n' \
+    "$(date -u +%FT%TZ)" "$NAME" "$1" "$2" "${3//\"/\'}" >> "$HISTORY"
+}
+skip() {  # reason fix
+  say "VM tests SKIPPED: $1"
+  [ -n "${2:-}" ] && say "  to run them: $2"
+  log skipped "" "$1"
+  if [ "$REQUIRED" = "1" ]; then say "MACFACTORY_REQUIRED=1, so blocking the push"; exit 1; fi
+  exit 0
+}
+
+[ -f "$CONF" ] || { say "no ci/macfactory.conf; nothing to run"; exit 0; }
+GOLDEN=""; TEST="ci/macos-test.sh"; TIMEOUT=900
+# shellcheck disable=SC1090
+. "$CONF"
+
+[ "$SKIP_ON_PURPOSE" = "1" ] && skip "MACFACTORY_SKIP=1 set by the person pushing"
+[ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] \
+  || skip "not an Apple-silicon Mac ($(uname -sm))" "push from an Apple-silicon Mac; CI still runs the headless tier"
+command -v tart >/dev/null 2>&1 || skip "tart not installed" "brew install openai/tools/tart"
+[ -d "$TART_HOME" ] \
+  || skip "TART_HOME $TART_HOME missing" "mount the disk that holds it, or set TART_HOME in $cfg"
+[ -n "$GOLDEN" ] || { say "${CONF#"$REPO"/} sets no GOLDEN"; exit 1; }
+tart list -q 2>/dev/null | grep -qx "$GOLDEN" \
+  || skip "image $GOLDEN not built yet" "$MACFACTORY bootstrap --plan $GOLDEN (then without --plan)"
+
+# collect pushed tips (skip branch deletions), de-duplicated
+shas=()
+while read -r _lref lsha _rref _rsha; do
+  [ "$lsha" = "$ZERO" ] && continue
+  [[ " ${shas[*]-} " == *" $lsha "* ]] || shas+=("$lsha")
+done
+[ ${#shas[@]} -eq 0 ] && exit 0
+
+status=0
+for sha in "${shas[@]}"; do
+  short="${sha:0:9}"
+  work="$(mktemp -d "${TMPDIR:-/tmp}/macfactory-gate.XXXXXX")"
+  src="$work/$NAME-$short"; mkdir -p "$src"
+  git -C "$REPO" archive "$sha" | tar -x -C "$src"
+  say "testing $short in a clean $GOLDEN clone: $TEST"
+  t0=$(date +%s)
+  "$MACFACTORY" run --golden "$GOLDEN" --timeout "$TIMEOUT" --repo "$src" -- "$TEST"
+  rc=$?
+  dt=$(( $(date +%s) - t0 ))
+  rm -rf "$work"
+  case $rc in
+    0) say "PASS $short (${dt}s)"; log pass "$sha" "${dt}s on $GOLDEN" ;;
+    2) say "FAIL $short: the VM never got far enough to run the test (${dt}s); see the run log above"
+       log fail "$sha" "vm-stage failure rc=2"; status=1 ;;
+    *) say "FAIL $short: $TEST exited $rc (${dt}s)"; log fail "$sha" "test exit $rc"; status=1 ;;
+  esac
+done
+[ $status -ne 0 ] && say "push blocked. Fix it, or bypass on purpose with: git push --no-verify"
+exit $status
