@@ -1,150 +1,199 @@
-# macfactory: disposable clean macOS virtual machines for installer testing
+# macfactory
 
-Run a command in a Mac that has never seen it, then throw that Mac away. For
-testing installers and setup scripts the way a new user meets them: no
-Homebrew, no Command Line Tools, fresh font registry, fresh app settings.
-Projects can gate every `git push` on a clean-Mac run of their own test.
+macfactory makes clean macOS virtual machines for testing how software installs
+on a Mac that has never seen it.
+
+Every Mac a developer uses every day has quietly gathered the things their
+software depends on: Homebrew, Apple's Command Line Tools, fonts, settings,
+permissions granted months ago and long forgotten. An installer that works on
+such a Mac can still fail on the first Mac a new user unpacks, and the developer
+may be the last person to find out. macfactory lets you see what that new user
+sees. It builds a Mac in a virtual machine, runs your command inside it, shows
+you what happened, and then throws that Mac away, so the next test begins just
+as clean as the first. A project can also ask for this test before every
+`git push`, so a change that would break a fresh install never leaves your
+machine.
 
 macOS and Mac are trademarks of Apple Inc. This project is not affiliated with,
 sponsored by or endorsed by Apple.
 
+## Getting started
+
+You need a Mac with Apple silicon, because only Apple's own Virtualization
+framework can run macOS as a guest, and it runs only there. macfactory uses
+[tart](https://github.com/openai/tart) to talk to that framework.
+
 ```bash
 brew install openai/tools/tart
 git clone https://github.com/GiantRavens/macfactory && cd macfactory
-./macfactory bootstrap --plan clean-mac-27.2   # what it will do, nothing yet
-./macfactory bootstrap clean-mac-27.2          # macOS from Apple's restore image
+./macfactory bootstrap --plan clean-mac-27.2   # show what would be done, and do nothing
+./macfactory bootstrap clean-mac-27.2          # build the first image from Apple's restore image
 ./macfactory run --repo ~/code/myproject -- ./install.sh
-./macfactory run --keep --repo . -- true       # leave the VM up to inspect it
-./macfactory list
-./macfactory clean                             # delete leftover qa-* clones
+./macfactory run --keep --repo . -- true       # leave the virtual machine running so you can look inside
+./macfactory list                              # show your images and any leftover test machines
+./macfactory clean                             # delete leftover test machines
 ```
 
-Needs an Apple-silicon Mac. `macvm` and `macvm-gate` are kept as aliases of
-the old names.
+The commands were once called `macvm` and `macvm-gate`, and those names still
+work.
 
-## Apple software and images
+## Apple's software, and yours
 
-macfactory contains no Apple software and distributes no disk images. You build
-every image yourself, on your own Mac:
+macfactory contains no Apple software, and it does not hand out disk images.
+You build every image yourself, on your own Mac, from software Apple gives you
+directly. This keeps the arrangement honest for everyone: Apple's software
+reaches you from Apple, under Apple's terms, and you accept those terms
+yourself.
 
-- **macOS comes from Apple.** `bootstrap` runs `tart create --from-ipsw latest`,
-  which asks Apple's servers, through Apple's Virtualization framework, for the
-  newest macOS restore image your Mac can virtualize. You then go through Setup
-  Assistant yourself, and accept macOS's license there, as on a new Mac.
-  Apple's macOS license allows running additional copies of macOS in virtual
-  machines on a Mac you own, within limits it sets (currently two): read the
-  license for your macOS version.
-- **No Apple Account.** Setup Assistant asks you to sign in; skip it. An image
-  signed in to your Apple Account, or your developer account, would carry it
-  into every clone, and into any image you shared.
-- **Command Line Tools need your own acceptance.** They are licensed under the
-  Xcode and Apple SDKs Agreement. `prepare/clt-iterm2.sh` refuses to install
-  them unless you set `APPLE_LICENSE_ACCEPTED=1`, which says you have read it.
-- **Keep images private.** A built image contains macOS. Don't `tart push` one
-  to a public registry or share it outside the Macs you are licensed to use it on.
-- **Third-party shortcut.** `bootstrap --third-party` pulls a prebuilt base
-  image (`alt=` in `images.lock`) published by Cirrus Labs instead of
-  installing from Apple. It is faster and fully unattended, but it is their
-  build under their terms, and it differs from a new Mac: Gatekeeper is off
-  (use `run --gatekeeper on` for faithful tests), and it has extra settings
-  (Screen Sharing on, Safari automation enabled).
+When you run `bootstrap`, it asks Apple's servers, through Apple's
+Virtualization framework, for the newest version of macOS your Mac can run as a
+guest. Then you go through Setup Assistant by hand, exactly as you would with a
+new Mac, and you accept the macOS license there. That license allows you to run
+additional copies of macOS in virtual machines on a Mac you own, within limits
+it sets out. At the time of writing the limit is two, but you should read the
+license that comes with your own version of macOS.
 
-The other software the prepare scripts download (iTerm2, Hammerspoon, Lua) is
-fetched from its own official site at build time, pinned by version and,
-where possible, by SHA-256. tart is under the Fair Source license
-(FSL-1.1-ALv2); macfactory only calls it.
+When Setup Assistant asks you to sign in with an Apple Account, skip that step.
+An image that was signed in would carry your account into every copy made from
+it, and into any image you ever shared.
 
-## How a run works
+Some images also need Apple's Command Line Tools, which are licensed under the
+Xcode and Apple SDKs Agreement. macfactory will not install them until you set
+`APPLE_LICENSE_ACCEPTED=1`, which is your statement that you have read that
+agreement and accept it. It checks this before it downloads anything, so you
+never find out halfway through a long build.
 
-tart drives Apple's Virtualization framework. A run prints its plan first,
-then: APFS-clones the golden image (instant, near-zero disk), boots it headless,
-waits for an IP and SSH, optionally turns Gatekeeper on, copies the repo in by
-tar over SSH (no `.git`, venvs or caches), runs the command in it, streams the
-output, and deletes the clone. Each run logs to `$MACFACTORY_RUNS/<id>/`:
-`plan.json`, `events.jsonl`, `vm.log`, `command.log`, `result.json`. The exit
-status is the command's, or 2 if the VM never got far enough to run it.
+A finished image contains macOS, so keep it to yourself. Please do not push one
+to a public registry or share it beyond the Macs you are licensed to use it on.
 
-SSH sessions start with a bare `PATH`; macfactory runs `path_helper` first, so
-the command sees `/usr/local/bin` the way a new user's Terminal does.
+If you would rather not wait for the installation, `bootstrap --third-party`
+downloads a ready-made base image that Cirrus Labs publishes instead. It is
+faster and needs no hands, but it is their build, offered under their terms,
+and it differs from a new Mac in a few ways. Gatekeeper is turned off in it, so
+use `run --gatekeeper on` when you want a faithful test, and it has Screen
+Sharing and Safari automation turned on.
+
+The other programs the build scripts install, iTerm2, Hammerspoon and Lua, are
+downloaded from their own official sites at build time, pinned to a version and,
+where possible, checked against a known SHA-256 checksum. tart is published
+under the Fair Source License (FSL-1.1-ALv2), and macfactory only calls it.
+
+## What happens during a run
+
+A run begins by printing its plan, so you can see what is about to happen before
+anything does. Then it makes a copy of the image you chose. Because Macs use the
+APFS file system, this copy takes almost no time and almost no disk space: the
+copy shares the original's data until something in it changes. macfactory starts
+the copy without a window, waits until it can reach it over SSH, and, if you
+asked, turns Gatekeeper on. It then copies your project inside, leaving out
+`.git`, virtual environments and caches, runs your command there, and shows you
+the output as it arrives. When the command finishes, the copy is deleted.
+
+Each run keeps a record in `$MACFACTORY_RUNS/<id>/`: the plan, a log of each
+step, the virtual machine's console, your command's output, and the result. The
+exit status is your command's own, or 2 if the virtual machine never got far
+enough to run it.
+
+An SSH session starts with a smaller `PATH` than Terminal does, so macfactory
+runs Apple's `path_helper` first. Your command then finds programs in
+`/usr/local/bin` just as it would in a new user's Terminal window.
 
 ## Settings
 
-From the environment, else `~/.config/macfactory/config` (`KEY=value` lines):
+macfactory reads its settings from the environment first, and then from
+`~/.config/macfactory/config`, a file of `KEY=value` lines.
 
-| Setting | Default | Meaning |
+| Setting | Default | What it controls |
 |---|---|---|
-| `TART_HOME` | `~/.tart` | where tart keeps images and clones (about 35 GB per image) |
-| `MACFACTORY_RUNS` | `~/Library/Logs/macfactory` | run logs and `gate-history.jsonl` |
-| `MACFACTORY_GOLDEN` | `clean-mac-27.2` | image `run` clones when `--golden` is not given |
+| `TART_HOME` | `~/.tart` | where tart keeps images and test machines, about 35 GB for each image |
+| `MACFACTORY_RUNS` | `~/Library/Logs/macfactory` | where run records and `gate-history.jsonl` are kept |
+| `MACFACTORY_GOLDEN` | `clean-mac-27.2` | the image `run` uses when you do not name one with `--golden` |
 
-If `TART_HOME` is on an external disk that is not mounted, macfactory refuses
-to run rather than fill your internal disk.
+If you keep `TART_HOME` on an external disk and that disk is not connected,
+macfactory stops and tells you, rather than quietly filling your internal disk.
 
-## The image family
+## The family of images
+
+Each image begins as a copy of the one above it, with something added:
 
 ```
 Apple restore image (ipsw:latest)
-  clean-mac-27.2                pristine: Setup Assistant done, no Command Line Tools, no Homebrew
-    clean-mac-27.2-clt-iterm2   + Command Line Tools + iTerm2
-      clean-mac-27.2-hammerspoon  + Hammerspoon 1.1.1 + Lua 5.4.7
-      qa-<run> ...              one per test, deleted after the run
+  clean-mac-27.2                Setup Assistant done; no Command Line Tools, no Homebrew
+    clean-mac-27.2-clt-iterm2   adds the Command Line Tools and iTerm2
+      clean-mac-27.2-hammerspoon  adds Hammerspoon 1.1.1 and Lua 5.4.7
+      qa-<run> ...              one copy for each test, deleted when it ends
 ```
 
-`images.lock` records how each image is built: the base from Apple's restore
-image (or a pinned third-party digest), each derived image from its parent and
-a `prepare/` script. `macfactory bootstrap NAME` builds whatever is missing on
-the way to `NAME`, printing the plan and checking license acceptance before it
-downloads anything. To pin a macOS version, replace `ipsw:latest` with the URL
-of an Apple restore image.
+The file `images.lock` records how each image is made. The first comes from
+Apple's restore image, or from a pinned third-party image if you choose that
+route, and each of the others comes from its parent and a script in `prepare/`.
+When you ask `bootstrap` for an image, it builds whatever is missing along the
+way. If you want a particular version of macOS rather than the newest, replace
+`ipsw:latest` with the web address of an Apple restore image.
 
-The base image's admin account is `admin` / `admin`, with passwordless sudo,
-auto-login, no sleep and no screen lock (`prepare/base.sh`), so tests can
-script it and GUI tests have a desktop. Gatekeeper and SIP stay on. The simple
-password is acceptable because clones live on tart's private NAT network inside
-your Mac and are deleted after each run. Watch a `--keep` clone with
-`open vnc://admin:admin@<ip>`.
+The first image has one account, named `admin` with the password `admin`. It
+can use `sudo` without a password, it logs in automatically, and it never
+sleeps or locks its screen (`prepare/base.sh` does this), so that tests can
+control it and tests with a graphical interface have a desktop to work on.
+Gatekeeper and System Integrity Protection stay on, as they are on any new Mac.
+So simple a password is safe here because these machines live on a private
+network inside your own Mac and last only as long as one test. To watch a
+machine you kept with `--keep`, open `vnc://admin:admin@<ip>`.
 
-Images are snapshots, not live layers: a newer base does not update the images
-built from it; rebuild them. `--save-as` shuts the guest down from inside
-(`sync; shutdown -h now`) before saving: `tart stop` alone cuts power before
-macOS flushes its last writes, which once left an empty `iTerm.app` in a
-prepared image.
+An image is a snapshot, not a live layer. When a newer base image arrives, the
+images built from the old one do not change, so you rebuild them. When
+macfactory saves a new image, it asks macOS inside the machine to shut itself
+down first. Simply stopping the machine cuts the power before macOS has written
+its last changes to disk, and that once left a saved image with an empty
+`iTerm.app`.
 
-Privacy grants (Accessibility, Input Monitoring) cannot be baked into an image
-while SIP is on: the system TCC database is read-only even with Full Disk
-Access. Tests that need them should report UNVERIFIABLE, not FAIL.
+Some permissions, such as Accessibility and Input Monitoring, cannot be built
+into an image while System Integrity Protection is on, because the database that
+records them cannot be changed even by an administrator. A test that needs one of
+these permissions should report that it could not verify the feature, rather
+than report a failure.
 
-## Gating pushes in a project
+## Testing before every push
 
-`macfactory-gate` runs a project's clean-Mac test on the exact commits being
-pushed (a `git archive` of each pushed tip, so uncommitted edits can't make a
-red commit look green). A project opts in with tracked files:
+`macfactory-gate` runs a project's clean-Mac test on the exact commits you are
+about to push. It tests a fresh export of each commit, so a change you have not
+committed can never make a broken commit look as if it passed. A project takes
+part by keeping a few files in its repository:
 
-- `ci/macfactory.conf`: `GOLDEN=` image, `TEST=` command (default `ci/macos-test.sh`), `TIMEOUT=`
-- `.githooks/pre-push`: finds `macfactory-gate` (`$MACFACTORY_GATE`, `PATH`, or a
-  `macfactory` checkout next to the project) and execs it
-- `.githooks/pre-commit`: the project's quick host-side checks
-- `ci/install-hooks.sh`: sets `core.hooksPath=.githooks`
+- `ci/macfactory.conf` names the image (`GOLDEN=`), the test command (`TEST=`,
+  which defaults to `ci/macos-test.sh`) and a time limit (`TIMEOUT=`).
+- `.githooks/pre-push` finds `macfactory-gate`, either through
+  `$MACFACTORY_GATE`, on your `PATH`, or in a `macfactory` folder next to the
+  project, and hands the push to it.
+- `.githooks/pre-commit` runs the project's quick checks on your own Mac.
+- `ci/install-hooks.sh` tells git to use those hooks.
 
-PASS lets the push go; a failed test or a broken VM run blocks it. A machine
-that cannot run the test (Intel, Linux, no tart, image disk not mounted, image
-not built yet) prints `VM tests SKIPPED: <reason>` and how to fix it, and lets
-the push go unless `MACFACTORY_REQUIRED=1`. `MACFACTORY_SKIP=1` skips on
-purpose. Every outcome is one line in `$MACFACTORY_RUNS/gate-history.jsonl`.
+If the test passes, the push goes ahead. If the test fails, or the virtual
+machine breaks down, the push stops. Some machines cannot run the test at all,
+because they are not Apple-silicon Macs, or tart is missing, or the image's disk
+is not connected, or the image has not been built yet. On those machines
+macfactory says plainly that the test was skipped, explains how to make it run,
+and lets the push go ahead, unless you have set `MACFACTORY_REQUIRED=1`. Setting
+`MACFACTORY_SKIP=1` skips the test on purpose. Every outcome is written as one
+line in `$MACFACTORY_RUNS/gate-history.jsonl`.
 
-Projects using it: [klonk](https://github.com/GiantRavens/klonk)
-(`clean-mac-27.2-hammerspoon`), retro-terminals (`clean-mac-27.2-clt-iterm2`).
+[klonk](https://github.com/GiantRavens/klonk) uses this gate with
+`clean-mac-27.2-hammerspoon`, and retro-terminals uses it with
+`clean-mac-27.2-clt-iterm2`.
 
 ## Limits
 
-Apple silicon only. Linux can't host these guests: Apple-silicon macOS needs
-Apple's framework, and Linux KVM runs only Intel macOS, which ended with
-macOS 26. GitHub's hosted macOS runners can run a project's headless tier but
-not nested macOS VMs.
+macfactory needs a Mac with Apple silicon. Linux cannot host these machines,
+because macOS for Apple silicon runs only under Apple's own framework, and the
+Linux virtual machines that once ran macOS ran the Intel version, which ended
+with macOS 26. GitHub's hosted macOS runners can run a project's quick checks,
+but they cannot run a macOS virtual machine inside themselves.
 
 ## License
 
-MIT, for the scripts in this repository only; see [LICENSE](LICENSE). It grants
-nothing in macOS, the Command Line Tools or any other Apple software, and nothing
-in the third-party software the prepare scripts download (tart, iTerm2,
-Hammerspoon, Lua). Each is under its own license, which you accept yourself.
+The scripts in this repository are released under the MIT License; see
+[LICENSE](LICENSE). That license covers these scripts and nothing else. It
+grants no rights in macOS, in the Command Line Tools or in any other Apple
+software, nor in the other programs the build scripts download, such as tart,
+iTerm2, Hammerspoon and Lua. Each of those has its own license, which you accept
+yourself.
