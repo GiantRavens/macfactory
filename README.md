@@ -144,4 +144,7 @@ not nested macOS VMs.
 
 ## License
 
-MIT, for the scripts in this repository only; see [LICENSE](LICENSE).
+MIT, for the scripts in this repository only; see [LICENSE](LICENSE). It grants
+nothing in macOS, the Command Line Tools or any other Apple software, and nothing
+in the third-party software the prepare scripts download (tart, iTerm2,
+Hammerspoon, Lua). Each is under its own license, which you accept yourself.
