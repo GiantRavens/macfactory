@@ -3,3 +3,4 @@
 # format: <local image>  <source>  [prepare script]
 clean-mac-27.2             ghcr.io/cirruslabs/macos-golden-gate-vanilla@sha256:b35695ce30453bcc1db961a476740be72a44c2a2e464b73ece1ff0fcac12a873
 clean-mac-27.2-clt-iterm2  clean-mac-27.2  prepare/clt-iterm2.sh
+clean-mac-27.2-hammerspoon clean-mac-27.2-clt-iterm2  prepare/hammerspoon.sh

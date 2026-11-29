@@ -205,7 +205,10 @@ def cmd_run(args):
 
         # ---- run
         stage = "command"
-        remote = f"cd ~/qa/{shlex.quote(repo.name)} && {command_str}"
+        # SSH gives a bare PATH (/usr/bin:/bin:/usr/sbin:/sbin); a new user's
+        # Terminal also has /etc/paths (incl. /usr/local/bin) via path_helper.
+        remote = (f'eval "$(/usr/libexec/path_helper -s)"; '
+                  f"cd ~/qa/{shlex.quote(repo.name)} && {command_str}")
         run.event("command", f"running: {command_str}", command=command_str)
         t0 = time.monotonic()
         with open(run.dir / "command.log", "w") as log:

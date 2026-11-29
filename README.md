@@ -58,6 +58,7 @@ and whatever a test changes dies with its clone.
 ghcr.io/cirruslabs/macos-golden-gate-vanilla:27.2   tart's download cache
   clean-mac-27.2                pristine: no Command Line Tools, no Homebrew
     clean-mac-27.2-clt-iterm2   + Command Line Tools + iTerm2 3.7.9
+      clean-mac-27.2-hammerspoon  + Hammerspoon 1.1.1 + lua 5.4.7 (klonk)
       qa-<run> ...              one per test, deleted after the run
 ```
 
@@ -75,6 +76,28 @@ now`) before saving. `tart stop` alone cuts power before macOS flushes its
 last writes; the first prepared image lost iTerm2 that way (an empty
 `iTerm.app`), while the Command Line Tools, installed two minutes earlier,
 survived.
+
+## Gating commits and pushes in a project
+
+`macvm-gate` runs a project's clean-Mac test on the exact commits being
+pushed (a `git archive` of each pushed tip, so uncommitted edits can't make a
+red commit look green). A project opts in with three tracked files:
+
+- `ci/macvm.conf`: `GOLDEN=` image, `TEST=` command (default `ci/macos-test.sh`), `TIMEOUT=`
+- `.githooks/pre-push`: finds `macvm-gate` (`$MACVM_GATE`, `PATH`, or `../macvm/`) and execs it
+- `.githooks/pre-commit`: the project's quick host-side checks
+
+`ci/install-hooks.sh` in the project sets `core.hooksPath=.githooks`. Results:
+PASS lets the push go, a failed test or a broken VM run blocks it, and a machine
+that cannot run macOS VMs at all (Intel, Linux, no tart, `TART_HOME` missing)
+prints `VM tests SKIPPED: <reason>` and lets it go unless `MACVM_REQUIRED=1`.
+Every outcome is one line in `$TART_HOME/../runs/gate-history.jsonl`.
+Wired in so far: klonk (`clean-mac-27.2-hammerspoon`), retro-terminals
+(`clean-mac-27.2-clt-iterm2`).
+
+Privacy grants (Accessibility, Input Monitoring) cannot be baked into an image
+while SIP is on: the system TCC database is read-only even with Full Disk
+Access. Tests that need them should report UNVERIFIABLE, not FAIL.
 
 ## Rebuilding on another Mac
 
