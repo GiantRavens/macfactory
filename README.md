@@ -1,18 +1,27 @@
 # macfactory
 
-macfactory makes clean macOS virtual machines for testing how software installs
-on a Mac that has never seen it.
+macfactory builds fresh macOS virtual machine images and uses them to test
+software installation as a step in your build and test pipeline.
 
 Every Mac a developer uses every day has quietly gathered the things their
 software depends on: Homebrew, Apple's Command Line Tools, fonts, settings,
 permissions granted months ago and long forgotten. An installer that works on
 such a Mac can still fail on the first Mac a new user unpacks, and the developer
-may be the last person to find out. macfactory lets you see what that new user
-sees. It builds a Mac in a virtual machine, runs your command inside it, shows
-you what happened, and then throws that Mac away, so the next test begins just
-as clean as the first. A project can also ask for this test before every
-`git push`, so a change that would break a fresh install never leaves your
-machine.
+may be the last person to find out. macfactory closes that gap in two parts.
+First, it builds a small family of clean images, starting from Apple's own
+restore image, and records how each one was made so it can be built again on
+any Apple-silicon Mac. Second, for each test it makes a throwaway copy of one of
+those images, installs and tests your software inside it, reports the result,
+and deletes the copy, so every test begins just as clean as the first.
+
+The pipeline step is a git pre-push hook. Before a push leaves your Mac,
+macfactory tests the exact commits being pushed in a fresh machine, and a commit
+that would break a fresh install is stopped there. It runs on your own Mac
+rather than on a hosted CI service because macOS virtual machines need Apple
+silicon, and the hosted macOS runners cannot run a virtual machine inside
+themselves. A project's quick checks can still run on those hosted runners, and
+klonk and retro-terminals do both. You can also run a single test by hand
+whenever you like.
 
 macOS and Mac are trademarks of Apple Inc. This project is not affiliated with,
 sponsored by or endorsed by Apple.
