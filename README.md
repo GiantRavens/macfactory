@@ -184,7 +184,13 @@ is not connected, or the image has not been built yet. On those machines
 macfactory says plainly that the test was skipped, explains how to make it run,
 and lets the push go ahead, unless you have set `MACFACTORY_REQUIRED=1`. Setting
 `MACFACTORY_SKIP=1` skips the test on purpose. Every outcome is written as one
-line in `$MACFACTORY_RUNS/gate-history.jsonl`.
+line in `$MACFACTORY_RUNS/gate-history.jsonl`, except when the disk that holds
+`MACFACTORY_RUNS` is not connected: then the outcome is only printed.
+
+A push made over ssh, from a scheduled job or by an agent often runs with a
+`PATH` that leaves out Homebrew. When tart is not on the `PATH`, the gate also
+looks in `/opt/homebrew/bin` and `/usr/local/bin`, says which tart it used, and
+runs the test with it.
 
 [klonk](https://github.com/GiantRavens/klonk) uses this gate with
 `clean-mac-27.2-hammerspoon`, and retro-terminals uses it with
