@@ -65,7 +65,20 @@ GOLDEN=""; TEST="ci/macos-test.sh"; TIMEOUT=900
 [ "$SKIP_ON_PURPOSE" = "1" ] && skip "MACFACTORY_SKIP=1 set by the person pushing"
 [ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] \
   || skip "not an Apple-silicon Mac ($(uname -sm))" "push from an Apple-silicon Mac; CI still runs the headless tier"
-command -v tart >/dev/null 2>&1 || skip "tart not installed" "brew install openai/tools/tart"
+# A push from ssh, cron, launchd or an agent session often has a PATH without Homebrew, and then tart
+# looked "not installed" while it was (2026-12-05, macfactory#6). Look in Homebrew's two homes too, and
+# put the one found on PATH so macfactory, which runs tart by name, finds the same one.
+if ! command -v tart >/dev/null 2>&1; then
+  for d in /opt/homebrew/bin /usr/local/bin; do
+    if [ -x "$d/tart" ]; then
+      say "tart is not on this PATH; using $d/tart"
+      export PATH="$d:$PATH"
+      break
+    fi
+  done
+fi
+command -v tart >/dev/null 2>&1 \
+  || skip "tart not installed (not on PATH, /opt/homebrew/bin or /usr/local/bin)" "brew install openai/tools/tart"
 [ -d "$TART_HOME" ] \
   || skip "TART_HOME $TART_HOME missing" "mount the disk that holds it, or set TART_HOME in $cfg"
 [ -n "$GOLDEN" ] || { say "${CONF#"$REPO"/} sets no GOLDEN"; exit 1; }
